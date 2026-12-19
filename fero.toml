@@ -1,0 +1,9 @@
+[package]
+name = "tempfile"
+version = "0.1.0"
+description = "Cross-platform temporary files and directories with automatic cleanup on drop"
+license = "MIT"
+repository = "https://github.com/fero-crates/tempfile"
+authors = ["Fero Contributors"]
+categories = ["filesystem", "os"]
+keywords = ["tempfile", "tempdir", "temporary", "fs", "cleanup"]

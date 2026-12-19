@@ -1,0 +1,869 @@
+//! Cross-platform temporary files and directories with automatic cleanup on
+//! drop.
+//!
+//! This crate provides [`TempDir`] for temporary directories,
+//! [`NamedTempFile`] for named temporary files, [`Builder`] for customizing
+//! names and entropy length, and top-level convenience functions
+//! ([`tempdir`], [`tempdir_in`], [`tempfile`], [`tempfile_in`]).
+//!
+//! Temporary resources are created atomically with exclusive creation flags
+//! and automatically removed when dropped unless disarmed with `keep` or
+//! `persist`.
+//!
+//! # Examples
+//!
+//! ```
+//! use std::io::{Read, Seek, SeekFrom, Write};
+//!
+//! fn main() -> std::io::Result<()> {
+//!     let dir = tempfile::tempdir()?;
+//!     let mut file = tempfile::tempfile_in(dir.path())?;
+//!     file.write_all(b"hello")?;
+//!     file.seek(SeekFrom::Start(0))?;
+//!
+//!     let mut buf = String::new();
+//!     file.read_to_string(&mut buf)?;
+//!     assert_eq!(buf, "hello");
+//!     Ok(())
+//! }
+//! ```
+
+use std::{
+    collections::hash_map::RandomState,
+    convert::AsRef,
+    env, fmt,
+    fs::{self, File, OpenOptions},
+    hash::{BuildHasher, Hasher},
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
+    mem::drop,
+    ops::Drop,
+    path::{Path, PathBuf},
+    process,
+    sync::atomic::{AtomicU64, Ordering},
+    time::SystemTime,
+};
+
+const DEFAULT_PREFIX: &str = ".tmp";
+const DEFAULT_RAND_BYTES: usize = 6;
+const MAX_RETRIES: usize = 64;
+const ALPHABET: &[u8] = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+// --- Unique name generation --------------------------------------------------
+
+fn next_seed() -> u64 {
+    let state = RandomState::new();
+    let mut hasher = state.build_hasher();
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let pid = process::id();
+    let nanos = match SystemTime::now().duration_since(SystemTime::UNIX_EPOCH) {
+        Ok(d) => d.as_nanos() as u64,
+        Err(e) => e.duration().as_nanos() as u64,
+    };
+    hasher.write_u64(seq);
+    hasher.write_u32(pid);
+    hasher.write_u64(nanos);
+    hasher.finish()
+}
+
+fn splitmix64(state: &mut u64) -> u64 {
+    *state = state.wrapping_add(0x9E3779B97F4A7C15);
+    let mut z = *state;
+    z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94D049BB133111EB);
+    z ^ (z >> 31)
+}
+
+fn generate_name(prefix: &str, suffix: &str, rand_len: usize) -> String {
+    let mut out = String::with_capacity(prefix.len() + rand_len + suffix.len());
+    out.push_str(prefix);
+    if rand_len > 0 {
+        let mut seed = next_seed();
+        let alphabet_len = ALPHABET.len() as u64;
+        let mut i = 0usize;
+        while i < rand_len {
+            let mut val = splitmix64(&mut seed);
+            let mut j = 0usize;
+            while j < 8 && i < rand_len {
+                let idx = (val % alphabet_len) as usize;
+                out.push(ALPHABET[idx] as char);
+                val /= alphabet_len;
+                j += 1;
+                i += 1;
+            }
+        }
+    }
+    out.push_str(suffix);
+    out
+}
+
+// --- Platform-specific helpers -----------------------------------------------
+
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
+fn create_exclusive_file(path: &Path) -> io::Result<File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+#[cfg(any(target_os = "windows", target_os = "js"))]
+fn create_exclusive_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
+fn create_exclusive_dir(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new().mode(0o700).create(path)
+}
+
+#[cfg(any(target_os = "windows", target_os = "js"))]
+fn create_exclusive_dir(path: &Path) -> io::Result<()> {
+    fs::create_dir(path)
+}
+
+#[cfg(target_os = "windows")]
+fn persist_inner(
+    file: &mut Option<File>,
+    path: &mut Option<PathBuf>,
+    new_path: &Path,
+) -> io::Result<File> {
+    let old_path = match path {
+        Some(p) => p.clone(),
+        None => {
+            return Err(io::Error::new(
+                ErrorKind::Other,
+                "temporary file path is unavailable",
+            ));
+        }
+    };
+    let pos = match file.as_mut() {
+        Some(f) => f.seek(SeekFrom::Current(0)).ok(),
+        None => None,
+    };
+    // Close the file handle before renaming so Windows does not reject the
+    // rename with a sharing violation.
+    drop(file.take());
+    // If rename fails, `path` stays armed so Drop cleans up the temp file.
+    fs::rename(&old_path, new_path)?;
+    *path = None;
+    let mut reopened = OpenOptions::new().read(true).write(true).open(new_path)?;
+    if let Some(offset) = pos {
+        let _ = reopened.seek(SeekFrom::Start(offset));
+    }
+    Ok(reopened)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn persist_inner(
+    file: &mut Option<File>,
+    path: &mut Option<PathBuf>,
+    new_path: &Path,
+) -> io::Result<File> {
+    let old_path = match path {
+        Some(p) => p.clone(),
+        None => {
+            return Err(io::Error::new(
+                ErrorKind::Other,
+                "temporary file path is unavailable",
+            ));
+        }
+    };
+    fs::rename(&old_path, new_path)?;
+    *path = None;
+    match file.take() {
+        Some(f) => Ok(f),
+        None => Err(io::Error::new(
+            ErrorKind::Other,
+            "temporary file handle is unavailable",
+        )),
+    }
+}
+
+fn create_tempdir_with(
+    dir: &Path,
+    prefix: &str,
+    suffix: &str,
+    rand_len: usize,
+) -> io::Result<TempDir> {
+    let attempts = if rand_len == 0 { 1 } else { MAX_RETRIES };
+    let mut attempt = 0usize;
+    loop {
+        let candidate = dir.join(generate_name(prefix, suffix, rand_len));
+        match create_exclusive_dir(&candidate) {
+            Ok(()) => {
+                return Ok(TempDir {
+                    path: Some(candidate),
+                });
+            }
+            Err(e) => {
+                attempt += 1;
+                if e.kind() == ErrorKind::AlreadyExists && attempt < attempts {
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
+fn create_tempfile_with(
+    dir: &Path,
+    prefix: &str,
+    suffix: &str,
+    rand_len: usize,
+) -> io::Result<NamedTempFile> {
+    let attempts = if rand_len == 0 { 1 } else { MAX_RETRIES };
+    let mut attempt = 0usize;
+    loop {
+        let candidate = dir.join(generate_name(prefix, suffix, rand_len));
+        match create_exclusive_file(&candidate) {
+            Ok(file) => {
+                return Ok(NamedTempFile {
+                    file: Some(file),
+                    path: Some(candidate),
+                });
+            }
+            Err(e) => {
+                attempt += 1;
+                if e.kind() == ErrorKind::AlreadyExists && attempt < attempts {
+                    continue;
+                }
+                return Err(e);
+            }
+        }
+    }
+}
+
+// --- TempDir -----------------------------------------------------------------
+
+/// A temporary directory that is automatically deleted along with all of its
+/// contents when dropped.
+///
+/// Use [`TempDir::keep`] to disable automatic deletion and retain the
+/// directory on disk, or [`TempDir::close`] to remove it immediately and
+/// observe any I/O error.
+///
+/// # Examples
+///
+/// ```
+/// fn main() -> std::io::Result<()> {
+///     let dir = tempfile::TempDir::new()?;
+///     let file_path = dir.path().join("data.txt");
+///     std::fs::write(&file_path, "abc")?;
+///     assert!(file_path.exists());
+///     dir.close()?;
+///     assert!(!file_path.exists());
+///     Ok(())
+/// }
+/// ```
+pub struct TempDir {
+    path: Option<PathBuf>,
+}
+
+impl TempDir {
+    /// Creates a new temporary directory inside [`std::env::temp_dir`].
+    pub fn new() -> io::Result<TempDir> {
+        Builder::new().tempdir()
+    }
+
+    /// Creates a new temporary directory inside `dir`.
+    pub fn new_in<P: AsRef<Path>>(dir: P) -> io::Result<TempDir> {
+        Builder::new().tempdir_in(dir)
+    }
+
+    /// Returns the filesystem path of this temporary directory.
+    pub fn path(&self) -> &Path {
+        match &self.path {
+            Some(p) => p.as_path(),
+            None => Path::new(""),
+        }
+    }
+
+    /// Disarms automatic cleanup and returns the directory's path.
+    ///
+    /// The caller becomes responsible for removing the directory if desired.
+    pub fn keep(mut self) -> PathBuf {
+        match self.path.take() {
+            Some(p) => p,
+            None => PathBuf::new(),
+        }
+    }
+
+    /// Closes and recursively removes the temporary directory immediately,
+    /// returning any I/O error encountered during removal.
+    pub fn close(mut self) -> io::Result<()> {
+        match self.path.take() {
+            Some(p) => fs::remove_dir_all(&p),
+            None => Ok(()),
+        }
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        self.path()
+    }
+}
+
+impl fmt::Debug for TempDir {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("TempDir")
+            .field("path", &self.path())
+            .finish()
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+// --- NamedTempFile -----------------------------------------------------------
+
+/// A named temporary file that is closed and automatically deleted when
+/// dropped.
+///
+/// The underlying [`File`] is opened for both reading and writing using
+/// exclusive creation. On drop, the file handle is closed before unlinking
+/// the path so removal succeeds cleanly on all platforms.
+///
+/// Use [`NamedTempFile::keep`] to retain the file at its temporary path,
+/// [`NamedTempFile::persist`] to move it to a permanent destination, or
+/// [`NamedTempFile::close`] to remove it immediately and inspect any I/O
+/// error.
+///
+/// # Examples
+///
+/// ```
+/// use std::io::Write;
+///
+/// fn main() -> std::io::Result<()> {
+///     let dir = tempfile::tempdir()?;
+///     let mut tmp = tempfile::NamedTempFile::new_in(dir.path())?;
+///     tmp.write_all(b"payload")?;
+///
+///     let dest = dir.path().join("final.txt");
+///     let _file = tmp.persist(&dest)?;
+///     assert_eq!(std::fs::read_to_string(&dest)?, "payload");
+///     Ok(())
+/// }
+/// ```
+pub struct NamedTempFile {
+    file: Option<File>,
+    path: Option<PathBuf>,
+}
+
+impl NamedTempFile {
+    /// Creates a new named temporary file inside [`std::env::temp_dir`].
+    pub fn new() -> io::Result<NamedTempFile> {
+        Builder::new().tempfile()
+    }
+
+    /// Creates a new named temporary file inside `dir`.
+    pub fn new_in<P: AsRef<Path>>(dir: P) -> io::Result<NamedTempFile> {
+        Builder::new().tempfile_in(dir)
+    }
+
+    /// Returns the filesystem path of this temporary file.
+    pub fn path(&self) -> &Path {
+        match &self.path {
+            Some(p) => p.as_path(),
+            None => Path::new(""),
+        }
+    }
+
+    /// Returns a shared reference to the underlying [`File`].
+    pub fn as_file(&self) -> &File {
+        self.file
+            .as_ref()
+            .expect("temporary file handle is unavailable")
+    }
+
+    /// Returns a mutable reference to the underlying [`File`].
+    pub fn as_file_mut(&mut self) -> &mut File {
+        self.file
+            .as_mut()
+            .expect("temporary file handle is unavailable")
+    }
+
+    /// Disarms automatic cleanup and returns the open [`File`] and its
+    /// [`PathBuf`].
+    pub fn keep(mut self) -> io::Result<(File, PathBuf)> {
+        let file = match self.file.take() {
+            Some(f) => f,
+            None => {
+                return Err(io::Error::new(
+                    ErrorKind::Other,
+                    "temporary file handle is unavailable",
+                ));
+            }
+        };
+        let path = match self.path.take() {
+            Some(p) => p,
+            None => {
+                return Err(io::Error::new(
+                    ErrorKind::Other,
+                    "temporary file path is unavailable",
+                ));
+            }
+        };
+        Ok((file, path))
+    }
+
+    /// Moves the temporary file to `new_path`, disarms automatic cleanup, and
+    /// returns the open [`File`].
+    ///
+    /// If `new_path` already exists, it is replaced where supported by the
+    /// operating system. If the rename fails, the temporary file is still
+    /// cleaned up when dropped.
+    pub fn persist<P: AsRef<Path>>(mut self, new_path: P) -> io::Result<File> {
+        persist_inner(&mut self.file, &mut self.path, new_path.as_ref())
+    }
+
+    /// Closes the file handle and removes the temporary file immediately,
+    /// returning any I/O error encountered during removal.
+    pub fn close(mut self) -> io::Result<()> {
+        drop(self.file.take());
+        match self.path.take() {
+            Some(p) => fs::remove_file(&p),
+            None => Ok(()),
+        }
+    }
+}
+
+impl AsRef<Path> for NamedTempFile {
+    fn as_ref(&self) -> &Path {
+        self.path()
+    }
+}
+
+impl Read for NamedTempFile {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.as_file_mut().read(buf)
+    }
+}
+
+impl Write for NamedTempFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.as_file_mut().write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.as_file_mut().flush()
+    }
+}
+
+impl Seek for NamedTempFile {
+    fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+        self.as_file_mut().seek(pos)
+    }
+}
+
+impl fmt::Debug for NamedTempFile {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("NamedTempFile")
+            .field("path", &self.path())
+            .field("file", &self.file)
+            .finish()
+    }
+}
+
+impl Drop for NamedTempFile {
+    fn drop(&mut self) {
+        // Close the open file handle before unlinking the path.
+        drop(self.file.take());
+        if let Some(path) = self.path.take() {
+            let _ = fs::remove_file(&path);
+        }
+    }
+}
+
+// --- Builder -----------------------------------------------------------------
+
+/// Configures the naming of temporary files and directories.
+///
+/// By default, names start with `".tmp"`, have no suffix, and include 6 random
+/// alphanumeric characters.
+///
+/// # Examples
+///
+/// ```
+/// fn main() -> std::io::Result<()> {
+///     let file = tempfile::Builder::new()
+///         .prefix("app-")
+///         .suffix(".log")
+///         .rand_bytes(8)
+///         .tempfile()?;
+///     let name = file.path().file_name().unwrap().to_str().unwrap();
+///     assert!(name.starts_with("app-"));
+///     assert!(name.ends_with(".log"));
+///     assert_eq!(name.len(), "app-".len() + 8 + ".log".len());
+///     Ok(())
+/// }
+/// ```
+#[derive(Clone, Debug)]
+pub struct Builder {
+    prefix: String,
+    suffix: String,
+    random_len: usize,
+}
+
+impl Builder {
+    /// Creates a new `Builder` with default settings (`prefix = ".tmp"`,
+    /// `suffix = ""`, `rand_bytes = 6`).
+    pub fn new() -> Builder {
+        Builder {
+            prefix: DEFAULT_PREFIX.to_string(),
+            suffix: String::new(),
+            random_len: DEFAULT_RAND_BYTES,
+        }
+    }
+
+    /// Sets the filename prefix for created temporary entries.
+    pub fn prefix(&mut self, prefix: &str) -> &mut Builder {
+        self.prefix = prefix.to_string();
+        self
+    }
+
+    /// Sets the filename suffix (for example, an extension such as `".txt"`)
+    /// for created temporary entries.
+    pub fn suffix(&mut self, suffix: &str) -> &mut Builder {
+        self.suffix = suffix.to_string();
+        self
+    }
+
+    /// Sets the number of random alphanumeric characters included between the
+    /// prefix and suffix.
+    pub fn rand_bytes(&mut self, rand: usize) -> &mut Builder {
+        self.random_len = rand;
+        self
+    }
+
+    /// Creates a new [`TempDir`] inside [`std::env::temp_dir`].
+    pub fn tempdir(&self) -> io::Result<TempDir> {
+        self.tempdir_in(env::temp_dir())
+    }
+
+    /// Creates a new [`TempDir`] inside `dir`.
+    pub fn tempdir_in<P: AsRef<Path>>(&self, dir: P) -> io::Result<TempDir> {
+        create_tempdir_with(
+            dir.as_ref(),
+            self.prefix.as_str(),
+            self.suffix.as_str(),
+            self.random_len,
+        )
+    }
+
+    /// Creates a new [`NamedTempFile`] inside [`std::env::temp_dir`].
+    pub fn tempfile(&self) -> io::Result<NamedTempFile> {
+        self.tempfile_in(env::temp_dir())
+    }
+
+    /// Creates a new [`NamedTempFile`] inside `dir`.
+    pub fn tempfile_in<P: AsRef<Path>>(&self, dir: P) -> io::Result<NamedTempFile> {
+        create_tempfile_with(
+            dir.as_ref(),
+            self.prefix.as_str(),
+            self.suffix.as_str(),
+            self.random_len,
+        )
+    }
+}
+
+impl Default for Builder {
+    fn default() -> Builder {
+        Builder::new()
+    }
+}
+
+// --- Free functions ----------------------------------------------------------
+
+/// Creates a new [`TempDir`] inside [`std::env::temp_dir`].
+pub fn tempdir() -> io::Result<TempDir> {
+    TempDir::new()
+}
+
+/// Creates a new [`TempDir`] inside `dir`.
+pub fn tempdir_in<P: AsRef<Path>>(dir: P) -> io::Result<TempDir> {
+    TempDir::new_in(dir)
+}
+
+/// Creates a new [`NamedTempFile`] inside [`std::env::temp_dir`].
+pub fn tempfile() -> io::Result<NamedTempFile> {
+    NamedTempFile::new()
+}
+
+/// Creates a new [`NamedTempFile`] inside `dir`.
+pub fn tempfile_in<P: AsRef<Path>>(dir: P) -> io::Result<NamedTempFile> {
+    NamedTempFile::new_in(dir)
+}
+
+// --- Tests -------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tempdir_auto_cleanup_with_nested_contents() {
+        let saved_path: PathBuf;
+        {
+            let dir = tempdir().unwrap();
+            saved_path = dir.path().to_path_buf();
+            assert!(saved_path.is_dir());
+
+            let nested = saved_path.join("sub").join("deep");
+            fs::create_dir_all(&nested).unwrap();
+            fs::write(nested.join("a.txt"), "hello").unwrap();
+            fs::write(saved_path.join("root.txt"), "world").unwrap();
+            assert!(nested.join("a.txt").is_file());
+        }
+        assert!(!saved_path.exists());
+    }
+
+    #[test]
+    fn tempdir_keep_disarms_cleanup() {
+        let kept_path: PathBuf;
+        {
+            let dir = TempDir::new().unwrap();
+            fs::write(dir.path().join("kept.txt"), "stay").unwrap();
+            kept_path = dir.keep();
+        }
+        assert!(kept_path.is_dir());
+        assert_eq!(
+            fs::read_to_string(kept_path.join("kept.txt")).unwrap(),
+            "stay"
+        );
+        fs::remove_dir_all(&kept_path).unwrap();
+        assert!(!kept_path.exists());
+    }
+
+    #[test]
+    fn tempdir_close_removes_and_reports_ok() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().to_path_buf();
+        fs::write(path.join("item.txt"), "123").unwrap();
+        assert!(path.is_dir());
+
+        dir.close().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn tempdir_in_creates_inside_parent() {
+        let parent = tempdir().unwrap();
+        let child_path: PathBuf;
+        {
+            let child = tempdir_in(parent.path()).unwrap();
+            child_path = child.path().to_path_buf();
+            assert!(child_path.is_dir());
+            assert_eq!(child_path.parent(), Some(parent.path()));
+        }
+        assert!(!child_path.exists());
+        assert!(parent.path().is_dir());
+    }
+
+    #[test]
+    fn tempdir_in_missing_parent_returns_error() {
+        let parent = tempdir().unwrap();
+        let missing = parent.path().join("does-not-exist");
+        let err = tempdir_in(&missing).unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn tempfile_write_read_and_auto_cleanup() {
+        let saved_path: PathBuf;
+        {
+            let mut tmp = tempfile().unwrap();
+            saved_path = tmp.path().to_path_buf();
+            assert!(saved_path.is_file());
+
+            tmp.as_file_mut().write_all(b"hello world").unwrap();
+            tmp.as_file_mut().seek(SeekFrom::Start(0)).unwrap();
+
+            let mut s = String::new();
+            tmp.as_file_mut().read_to_string(&mut s).unwrap();
+            assert_eq!(s, "hello world");
+
+            // Also verify direct Read/Write/Seek impls on NamedTempFile.
+            tmp.seek(SeekFrom::Start(0)).unwrap();
+            let mut s2 = String::new();
+            tmp.read_to_string(&mut s2).unwrap();
+            assert_eq!(s2, "hello world");
+
+            // Verify as_file() works too.
+            assert_eq!(tmp.as_file().metadata().unwrap().len(), 11);
+        }
+        assert!(!saved_path.exists());
+    }
+
+    #[test]
+    fn tempfile_keep_disarms_cleanup() {
+        let dir = tempdir().unwrap();
+        let kept_path: PathBuf;
+        {
+            let mut tmp = tempfile_in(dir.path()).unwrap();
+            tmp.write_all(b"keep me").unwrap();
+            let (mut file, path) = tmp.keep().unwrap();
+            file.seek(SeekFrom::Start(0)).unwrap();
+            let mut s = String::new();
+            file.read_to_string(&mut s).unwrap();
+            assert_eq!(s, "keep me");
+            kept_path = path;
+        }
+        assert!(kept_path.is_file());
+        assert_eq!(fs::read_to_string(&kept_path).unwrap(), "keep me");
+    }
+
+    #[test]
+    fn tempfile_close_removes_file() {
+        let dir = tempdir().unwrap();
+        let mut tmp = NamedTempFile::new_in(dir.path()).unwrap();
+        tmp.write_all(b"bye").unwrap();
+        let path = tmp.path().to_path_buf();
+        assert!(path.is_file());
+
+        tmp.close().unwrap();
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn tempfile_persist_moves_and_replaces() {
+        let dir = tempdir().unwrap();
+        let dest = dir.path().join("target.txt");
+
+        // Persist to a new path.
+        let mut tmp1 = tempfile_in(dir.path()).unwrap();
+        let orig_path = tmp1.path().to_path_buf();
+        tmp1.write_all(b"first version").unwrap();
+        let mut file1 = tmp1.persist(&dest).unwrap();
+        assert!(!orig_path.exists());
+        assert!(dest.is_file());
+
+        // Cursor position should be preserved so appending writes at the end.
+        file1.write_all(b"!").unwrap();
+        file1.seek(SeekFrom::Start(0)).unwrap();
+        let mut content = String::new();
+        file1.read_to_string(&mut content).unwrap();
+        assert_eq!(content, "first version!");
+        drop(file1);
+
+        // Persist over an existing destination file.
+        let mut tmp2 = tempfile_in(dir.path()).unwrap();
+        let orig_path2 = tmp2.path().to_path_buf();
+        tmp2.write_all(b"second version").unwrap();
+        let mut file2 = tmp2.persist(&dest).unwrap();
+        assert!(!orig_path2.exists());
+        file2.seek(SeekFrom::Start(0)).unwrap();
+        let mut content2 = String::new();
+        file2.read_to_string(&mut content2).unwrap();
+        assert_eq!(content2, "second version");
+    }
+
+    #[test]
+    fn tempfile_persist_failure_cleans_up_temp() {
+        let dir = tempdir().unwrap();
+        let bad_dest = dir.path().join("nonexistent-dir").join("out.txt");
+        let tmp = tempfile_in(dir.path()).unwrap();
+        let orig_path = tmp.path().to_path_buf();
+        assert!(orig_path.is_file());
+
+        let res = tmp.persist(&bad_dest);
+        assert!(res.is_err());
+        assert!(!orig_path.exists());
+        assert!(!bad_dest.exists());
+    }
+
+    #[test]
+    fn builder_prefix_suffix_and_rand_bytes() {
+        let dir = tempdir().unwrap();
+
+        let mut b = Builder::new();
+        b.prefix("pre-").suffix(".dat").rand_bytes(10);
+
+        let f = b.tempfile_in(dir.path()).unwrap();
+        let fname = f.path().file_name().unwrap().to_str().unwrap();
+        assert!(fname.starts_with("pre-"));
+        assert!(fname.ends_with(".dat"));
+        assert_eq!(fname.len(), 4 + 10 + 4);
+
+        let d = b.tempdir_in(dir.path()).unwrap();
+        let dname = d.path().file_name().unwrap().to_str().unwrap();
+        assert!(dname.starts_with("pre-"));
+        assert!(dname.ends_with(".dat"));
+        assert_eq!(dname.len(), 4 + 10 + 4);
+    }
+
+    #[test]
+    fn builder_zero_rand_bytes_detects_collision() {
+        let dir = tempdir().unwrap();
+        let mut b = Builder::new();
+        b.prefix("exact").suffix(".tmp").rand_bytes(0);
+
+        let _first = b.tempfile_in(dir.path()).unwrap();
+        let second = b.tempfile_in(dir.path());
+        assert_eq!(second.unwrap_err().kind(), ErrorKind::AlreadyExists);
+
+        let mut db = Builder::new();
+        db.prefix("exact-dir").suffix("").rand_bytes(0);
+        let _d1 = db.tempdir_in(dir.path()).unwrap();
+        let d2 = db.tempdir_in(dir.path());
+        assert_eq!(d2.unwrap_err().kind(), ErrorKind::AlreadyExists);
+    }
+
+    #[test]
+    fn generates_distinct_entries_in_batch() {
+        let dir = tempdir().unwrap();
+        let mut files: Vec<NamedTempFile> = Vec::new();
+        let mut i = 0usize;
+        while i < 32 {
+            files.push(tempfile_in(dir.path()).unwrap());
+            i += 1;
+        }
+        assert_eq!(files.len(), 32);
+        // All 32 exist simultaneously.
+        for f in files.iter() {
+            assert!(f.path().is_file());
+        }
+    }
+
+    #[test]
+    fn debug_formatting_works() {
+        let dir = tempdir().unwrap();
+        let d_dbg = format!("{:?}", dir);
+        assert!(d_dbg.contains("TempDir"));
+
+        let f = tempfile_in(dir.path()).unwrap();
+        let f_dbg = format!("{:?}", f);
+        assert!(f_dbg.contains("NamedTempFile"));
+
+        let b = Builder::default();
+        let b_dbg = format!("{:?}", b);
+        assert!(b_dbg.contains("Builder"));
+    }
+
+    #[test]
+    fn as_ref_path_works() {
+        let dir = tempdir().unwrap();
+        let p: &Path = dir.as_ref();
+        assert_eq!(p, dir.path());
+
+        let f = tempfile_in(&dir).unwrap();
+        let fp: &Path = f.as_ref();
+        assert_eq!(fp, f.path());
+    }
+}
