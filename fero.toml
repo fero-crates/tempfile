@@ -1,6 +1,6 @@
 [package]
 name = "tempfile"
-version = "0.1.0"
+version = "0.1.1"
 description = "Cross-platform temporary files and directories with automatic cleanup on drop"
 license = "MIT"
 repository = "https://github.com/fero-crates/tempfile"
