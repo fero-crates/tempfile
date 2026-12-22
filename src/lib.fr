@@ -399,23 +399,17 @@ impl NamedTempFile {
     /// Disarms automatic cleanup and returns the open [`File`] and its
     /// [`PathBuf`].
     pub fn keep(mut self) -> io::Result<(File, PathBuf)> {
-        let file = match self.file.take() {
-            Some(f) => f,
-            None => {
-                return Err(io::Error::new(
-                    ErrorKind::Other,
-                    "temporary file handle is unavailable",
-                ));
-            }
+        let Some(file) = self.file.take() else {
+            return Err(io::Error::new(
+                ErrorKind::Other,
+                "temporary file handle is unavailable",
+            ));
         };
-        let path = match self.path.take() {
-            Some(p) => p,
-            None => {
-                return Err(io::Error::new(
-                    ErrorKind::Other,
-                    "temporary file path is unavailable",
-                ));
-            }
+        let Some(path) = self.path.take() else {
+            return Err(io::Error::new(
+                ErrorKind::Other,
+                "temporary file path is unavailable",
+            ));
         };
         Ok((file, path))
     }
