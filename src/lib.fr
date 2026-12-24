@@ -268,7 +268,7 @@ pub struct TempDir {
 }
 
 impl TempDir {
-    /// Creates a new temporary directory inside [`std::env::temp_dir`].
+    /// Creates a new temporary directory inside `std::env::temp_dir`.
     pub fn new() -> io::Result<TempDir> {
         Builder::new().tempdir()
     }
@@ -333,7 +333,7 @@ impl Drop for TempDir {
 /// A named temporary file that is closed and automatically deleted when
 /// dropped.
 ///
-/// The underlying [`File`] is opened for both reading and writing using
+/// The underlying `File` is opened for both reading and writing using
 /// exclusive creation. On drop, the file handle is closed before unlinking
 /// the path so removal succeeds cleanly on all platforms.
 ///
@@ -364,7 +364,7 @@ pub struct NamedTempFile {
 }
 
 impl NamedTempFile {
-    /// Creates a new named temporary file inside [`std::env::temp_dir`].
+    /// Creates a new named temporary file inside `std::env::temp_dir`.
     pub fn new() -> io::Result<NamedTempFile> {
         Builder::new().tempfile()
     }
@@ -382,22 +382,22 @@ impl NamedTempFile {
         }
     }
 
-    /// Returns a shared reference to the underlying [`File`].
+    /// Returns a shared reference to the underlying `File`.
     pub fn as_file(&self) -> &File {
         self.file
             .as_ref()
             .expect("temporary file handle is unavailable")
     }
 
-    /// Returns a mutable reference to the underlying [`File`].
+    /// Returns a mutable reference to the underlying `File`.
     pub fn as_file_mut(&mut self) -> &mut File {
         self.file
             .as_mut()
             .expect("temporary file handle is unavailable")
     }
 
-    /// Disarms automatic cleanup and returns the open [`File`] and its
-    /// [`PathBuf`].
+    /// Disarms automatic cleanup and returns the open `File` and its
+    /// `PathBuf`.
     pub fn keep(mut self) -> io::Result<(File, PathBuf)> {
         let Some(file) = self.file.take() else {
             return Err(io::Error::new(
@@ -415,7 +415,7 @@ impl NamedTempFile {
     }
 
     /// Moves the temporary file to `new_path`, disarms automatic cleanup, and
-    /// returns the open [`File`].
+    /// returns the open `File`.
     ///
     /// If `new_path` already exists, it is replaced where supported by the
     /// operating system. If the rename fails, the temporary file is still
@@ -543,7 +543,7 @@ impl Builder {
         self
     }
 
-    /// Creates a new [`TempDir`] inside [`std::env::temp_dir`].
+    /// Creates a new [`TempDir`] inside `std::env::temp_dir`.
     pub fn tempdir(&self) -> io::Result<TempDir> {
         self.tempdir_in(env::temp_dir())
     }
@@ -558,7 +558,7 @@ impl Builder {
         )
     }
 
-    /// Creates a new [`NamedTempFile`] inside [`std::env::temp_dir`].
+    /// Creates a new [`NamedTempFile`] inside `std::env::temp_dir`.
     pub fn tempfile(&self) -> io::Result<NamedTempFile> {
         self.tempfile_in(env::temp_dir())
     }
@@ -582,7 +582,7 @@ impl Default for Builder {
 
 // --- Free functions ----------------------------------------------------------
 
-/// Creates a new [`TempDir`] inside [`std::env::temp_dir`].
+/// Creates a new [`TempDir`] inside `std::env::temp_dir`.
 pub fn tempdir() -> io::Result<TempDir> {
     TempDir::new()
 }
@@ -592,7 +592,7 @@ pub fn tempdir_in<P: AsRef<Path>>(dir: P) -> io::Result<TempDir> {
     TempDir::new_in(dir)
 }
 
-/// Creates a new [`NamedTempFile`] inside [`std::env::temp_dir`].
+/// Creates a new [`NamedTempFile`] inside `std::env::temp_dir`.
 pub fn tempfile() -> io::Result<NamedTempFile> {
     NamedTempFile::new()
 }
