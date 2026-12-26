@@ -4,13 +4,17 @@
 //! drop.
 //!
 //! This crate provides [`TempDir`] for temporary directories,
-//! [`NamedTempFile`] for named temporary files, [`Builder`] for customizing
-//! names and entropy length, and top-level convenience functions
-//! ([`tempdir`], [`tempdir_in`], [`tempfile`], [`tempfile_in`]).
+//! [`NamedTempFile`] for named temporary files, [`PersistError`] for recovering
+//! failed [`NamedTempFile::persist`] calls, [`Builder`] for customizing names
+//! and entropy length, and top-level convenience functions ([`tempdir`],
+//! [`tempdir_in`], [`tempfile`], [`tempfile_in`]).
 //!
 //! Temporary resources are created atomically with exclusive creation flags
 //! and automatically removed when dropped unless disarmed with `keep` or
-//! `persist`.
+//! `persist`. Because cleanup runs in [`Drop`] on a named filesystem path
+//! (rather than an unlinked anonymous file descriptor), abnormal termination
+//! such as `SIGKILL`, `std::process::abort`, or `std::mem::forget` will leave
+//! temporary entries behind on disk.
 //!
 //! # Examples
 //!
@@ -32,14 +36,14 @@
 
 use std::{
     collections::hash_map::RandomState,
-    convert::AsRef,
+    convert::{AsRef, From},
     env, fmt,
     fs::{self, File, OpenOptions},
     hash::{BuildHasher, Hasher},
     io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
     mem::drop,
     ops::Drop,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process,
     sync::atomic::{AtomicU64, Ordering},
     time::SystemTime,
@@ -134,56 +138,130 @@ fn create_exclusive_dir(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "windows")]
-fn persist_inner(
-    file: &mut Option<File>,
-    path: &mut Option<PathBuf>,
-    new_path: &Path,
-) -> io::Result<File> {
-    let old_path = match path {
-        Some(p) => p.clone(),
-        None => {
-            return Err(io::Error::new(
-                ErrorKind::Other,
-                "temporary file path is unavailable",
-            ));
+const ERROR_SHARING_VIOLATION: i32 = 32;
+
+#[cfg(target_os = "windows")]
+fn persist_inner(mut temp: NamedTempFile, new_path: &Path) -> Result<File, PersistError> {
+    let Some(old_path) = temp.path.clone() else {
+        return Err(PersistError {
+            error: io::Error::new(ErrorKind::Other, "temporary file path is unavailable"),
+            file: temp,
+        });
+    };
+    // Fero opens files with `FILE_SHARE_DELETE`, so `fs::rename` can move the
+    // open file atomically without a close-and-reopen TOCTOU window on
+    // NTFS/ReFS.
+    match fs::rename(&old_path, new_path) {
+        Ok(()) => {
+            temp.path = None;
+            let Some(file) = temp.file.take() else {
+                return Err(PersistError {
+                    error: io::Error::new(ErrorKind::Other, "temporary file handle is unavailable"),
+                    file: temp,
+                });
+            };
+            return Ok(file);
+        }
+        Err(error) => {
+            if error.raw_os_error() != Some(ERROR_SHARING_VIOLATION) {
+                return Err(PersistError { error, file: temp });
+            }
+        }
+    }
+
+    // Fallback for filesystems that reject renaming an open handle with
+    // `ERROR_SHARING_VIOLATION`: record cursor position, close handle, rename,
+    // and reopen.
+    let pos = temp
+        .file
+        .as_mut()
+        .and_then(|f| f.seek(SeekFrom::Current(0)).ok());
+    drop(temp.file.take());
+    if let Err(error) = fs::rename(&old_path, new_path) {
+        if let Ok(mut reopened) = OpenOptions::new().read(true).write(true).open(&old_path) {
+            if let Some(offset) = pos {
+                let _ = reopened.seek(SeekFrom::Start(offset));
+            }
+            temp.file = Some(reopened);
+        }
+        return Err(PersistError { error, file: temp });
+    }
+    temp.path = None;
+    let mut reopened = match OpenOptions::new().read(true).write(true).open(new_path) {
+        Ok(f) => f,
+        Err(error) => {
+            if fs::rename(new_path, &old_path).is_ok() {
+                temp.path = Some(old_path);
+            }
+            return Err(PersistError { error, file: temp });
         }
     };
-    let pos = match file.as_mut() {
-        Some(f) => f.seek(SeekFrom::Current(0)).ok(),
-        None => None,
-    };
-    // Close the file handle before renaming so Windows does not reject the
-    // rename with a sharing violation.
-    drop(file.take());
-    // If rename fails, `path` stays armed so Drop cleans up the temp file.
-    fs::rename(&old_path, new_path)?;
-    *path = None;
-    let mut reopened = OpenOptions::new().read(true).write(true).open(new_path)?;
     if let Some(offset) = pos {
-        let _ = reopened.seek(SeekFrom::Start(offset));
+        let seek_res = reopened.seek(SeekFrom::Start(offset));
+        if let Err(error) = seek_res {
+            return Err(PersistError { error, file: temp });
+        }
     }
     Ok(reopened)
 }
 
 #[cfg(not(target_os = "windows"))]
-fn persist_inner(
-    file: &mut Option<File>,
-    path: &mut Option<PathBuf>,
-    new_path: &Path,
-) -> io::Result<File> {
-    let old_path = match path {
-        Some(p) => p.clone(),
-        None => {
+fn persist_inner(mut temp: NamedTempFile, new_path: &Path) -> Result<File, PersistError> {
+    let Some(old_path) = temp.path.clone() else {
+        return Err(PersistError {
+            error: io::Error::new(ErrorKind::Other, "temporary file path is unavailable"),
+            file: temp,
+        });
+    };
+    if let Err(error) = fs::rename(&old_path, new_path) {
+        return Err(PersistError { error, file: temp });
+    }
+    temp.path = None;
+    let Some(file) = temp.file.take() else {
+        return Err(PersistError {
+            error: io::Error::new(ErrorKind::Other, "temporary file handle is unavailable"),
+            file: temp,
+        });
+    };
+    Ok(file)
+}
+
+fn validate_affix(value: &str, label: &str) -> io::Result<()> {
+    for b in value.as_bytes().iter() {
+        if *b == b'/' || *b == b'\\' || *b == 0 {
             return Err(io::Error::new(
-                ErrorKind::Other,
-                "temporary file path is unavailable",
+                ErrorKind::InvalidInput,
+                format!("temporary {} must not contain path separators or NUL", label),
             ));
         }
-    };
-    fs::rename(&old_path, new_path)?;
-    *path = None;
-    file.take()
-        .ok_or_else(|| io::Error::new(ErrorKind::Other, "temporary file handle is unavailable"))
+    }
+    if value == ".." {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            format!("temporary {} must not be `..`", label),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_generated_name(name: &str) -> io::Result<()> {
+    if name.is_empty() || name == "." || name == ".." {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "temporary entry name must be a normal file name",
+        ));
+    }
+    let mut comps = Path::new(name).components();
+    if !matches!(
+        (comps.next(), comps.next()),
+        (Some(Component::Normal(_)), None)
+    ) {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "temporary entry name must be a single path component",
+        ));
+    }
+    Ok(())
 }
 
 fn create_tempdir_with(
@@ -192,10 +270,14 @@ fn create_tempdir_with(
     suffix: &str,
     rand_len: usize,
 ) -> io::Result<TempDir> {
+    validate_affix(prefix, "prefix")?;
+    validate_affix(suffix, "suffix")?;
     let attempts = if rand_len == 0 { 1 } else { MAX_RETRIES };
     let mut attempt = 0usize;
     loop {
-        let candidate = dir.join(generate_name(prefix, suffix, rand_len));
+        let name = generate_name(prefix, suffix, rand_len);
+        validate_generated_name(name.as_str())?;
+        let candidate = dir.join(name);
         match create_exclusive_dir(&candidate) {
             Ok(()) => {
                 return Ok(TempDir {
@@ -219,10 +301,14 @@ fn create_tempfile_with(
     suffix: &str,
     rand_len: usize,
 ) -> io::Result<NamedTempFile> {
+    validate_affix(prefix, "prefix")?;
+    validate_affix(suffix, "suffix")?;
     let attempts = if rand_len == 0 { 1 } else { MAX_RETRIES };
     let mut attempt = 0usize;
     loop {
-        let candidate = dir.join(generate_name(prefix, suffix, rand_len));
+        let name = generate_name(prefix, suffix, rand_len);
+        validate_generated_name(name.as_str())?;
+        let candidate = dir.join(name);
         match create_exclusive_file(&candidate) {
             Ok(file) => {
                 return Ok(NamedTempFile {
@@ -328,6 +414,48 @@ impl Drop for TempDir {
     }
 }
 
+/// Error returned when [`NamedTempFile::persist`] fails.
+///
+/// Contains both the underlying `io::Error` and the original
+/// [`NamedTempFile`] so callers can inspect the error, recover, or fall back
+/// to copying across filesystems (for example on cross-device rename errors).
+/// Dropping a `PersistError` automatically closes and deletes the temporary
+/// file. `PersistError` also implements `From<PersistError> for io::Error`, so
+/// `?` works directly inside functions returning `io::Result`.
+pub struct PersistError {
+    /// The underlying I/O error returned while persisting the file.
+    pub error: io::Error,
+    /// The temporary file that could not be persisted.
+    pub file: NamedTempFile,
+}
+
+impl fmt::Debug for PersistError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("PersistError")
+            .field("error", &self.error)
+            .field("file", &self.file)
+            .finish()
+    }
+}
+
+impl fmt::Display for PersistError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "failed to persist temporary file: {}", self.error)
+    }
+}
+
+impl std::error::Error for PersistError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.error)
+    }
+}
+
+impl From<PersistError> for io::Error {
+    fn from(err: PersistError) -> io::Error {
+        err.error
+    }
+}
+
 // --- NamedTempFile -----------------------------------------------------------
 
 /// A named temporary file that is closed and automatically deleted when
@@ -335,7 +463,10 @@ impl Drop for TempDir {
 ///
 /// The underlying `File` is opened for both reading and writing using
 /// exclusive creation. On drop, the file handle is closed before unlinking
-/// the path so removal succeeds cleanly on all platforms.
+/// the path so removal succeeds cleanly on all platforms. Because removal
+/// happens in `Drop`, abnormal termination (such as `SIGKILL`,
+/// `std::process::abort`, or `std::mem::forget`) will leave the file behind
+/// on disk.
 ///
 /// Use [`NamedTempFile::keep`] to retain the file at its temporary path,
 /// [`NamedTempFile::persist`] to move it to a permanent destination, or
@@ -418,10 +549,12 @@ impl NamedTempFile {
     /// returns the open `File`.
     ///
     /// If `new_path` already exists, it is replaced where supported by the
-    /// operating system. If the rename fails, the temporary file is still
-    /// cleaned up when dropped.
-    pub fn persist<P: AsRef<Path>>(mut self, new_path: P) -> io::Result<File> {
-        persist_inner(&mut self.file, &mut self.path, new_path.as_ref())
+    /// operating system. On failure, returns [`PersistError`] containing both
+    /// the I/O error and the still-live [`NamedTempFile`] so callers can
+    /// recover or fall back to copying; dropping the error cleans up the
+    /// temporary file automatically.
+    pub fn persist<P: AsRef<Path>>(self, new_path: P) -> Result<File, PersistError> {
+        persist_inner(self, new_path.as_ref())
     }
 
     /// Closes the file handle and removes the temporary file immediately,
@@ -524,6 +657,9 @@ impl Builder {
     }
 
     /// Sets the filename prefix for created temporary entries.
+    ///
+    /// Prefixes containing path separators (`/` or `\`), NUL bytes, or `..`
+    /// are rejected with `ErrorKind::InvalidInput` when creating an entry.
     pub fn prefix(&mut self, prefix: &str) -> &mut Builder {
         self.prefix = prefix.to_string();
         self
@@ -531,6 +667,9 @@ impl Builder {
 
     /// Sets the filename suffix (for example, an extension such as `".txt"`)
     /// for created temporary entries.
+    ///
+    /// Suffixes containing path separators (`/` or `\`), NUL bytes, or `..`
+    /// are rejected with `ErrorKind::InvalidInput` when creating an entry.
     pub fn suffix(&mut self, suffix: &str) -> &mut Builder {
         self.suffix = suffix.to_string();
         self
@@ -593,11 +732,17 @@ pub fn tempdir_in<P: AsRef<Path>>(dir: P) -> io::Result<TempDir> {
 }
 
 /// Creates a new [`NamedTempFile`] inside `std::env::temp_dir`.
+///
+/// The file has a path on disk and is removed when dropped; abnormal process
+/// termination (`SIGKILL`, `std::process::abort`) will leave it behind.
 pub fn tempfile() -> io::Result<NamedTempFile> {
     NamedTempFile::new()
 }
 
 /// Creates a new [`NamedTempFile`] inside `dir`.
+///
+/// The file has a path on disk and is removed when dropped; abnormal process
+/// termination (`SIGKILL`, `std::process::abort`) will leave it behind.
 pub fn tempfile_in<P: AsRef<Path>>(dir: P) -> io::Result<NamedTempFile> {
     NamedTempFile::new_in(dir)
 }
@@ -766,17 +911,96 @@ mod tests {
     }
 
     #[test]
-    fn tempfile_persist_failure_cleans_up_temp() {
+    fn tempfile_persist_failure_returns_file_and_cleans_up_on_drop() {
         let dir = tempdir().unwrap();
         let bad_dest = dir.path().join("nonexistent-dir").join("out.txt");
-        let tmp = tempfile_in(dir.path()).unwrap();
+        let mut tmp = tempfile_in(dir.path()).unwrap();
+        tmp.write_all(b"recoverable").unwrap();
         let orig_path = tmp.path().to_path_buf();
         assert!(orig_path.is_file());
 
-        let res = tmp.persist(&bad_dest);
-        assert!(res.is_err());
-        assert!(!orig_path.exists());
+        let err = tmp.persist(&bad_dest).unwrap_err();
+        assert_eq!(err.file.path(), orig_path.as_path());
+        assert!(orig_path.is_file());
         assert!(!bad_dest.exists());
+
+        // `PersistError` implements Display, Debug, and std::error::Error.
+        assert!(format!("{}", err).contains("failed to persist temporary file"));
+        assert!(format!("{:?}", err).contains("PersistError"));
+        let dyn_err: &dyn std::error::Error = &err;
+        assert!(dyn_err.source().is_some());
+
+        // Dropping the error cleans up the temporary file automatically.
+        drop(err);
+        assert!(!orig_path.exists());
+    }
+
+    #[test]
+    fn tempfile_persist_failure_can_recover_and_retry() {
+        let dir = tempdir().unwrap();
+        let bad_dest = dir.path().join("missing-subdir").join("out.txt");
+        let good_dest = dir.path().join("recovered.txt");
+
+        let mut tmp = tempfile_in(dir.path()).unwrap();
+        tmp.write_all(b"saved payload").unwrap();
+
+        let err = tmp.persist(&bad_dest).unwrap_err();
+        let _file = err.file.persist(&good_dest).unwrap();
+        assert_eq!(fs::read_to_string(&good_dest).unwrap(), "saved payload");
+    }
+
+    #[test]
+    fn builder_rejects_invalid_prefix_and_suffix() {
+        let dir = tempdir().unwrap();
+
+        for bad in ["../escape", "sub/name", "sub\\name", "..", "a\0b"].iter() {
+            let err_f = Builder::new()
+                .prefix(bad)
+                .tempfile_in(dir.path())
+                .unwrap_err();
+            assert_eq!(err_f.kind(), ErrorKind::InvalidInput);
+            let err_d = Builder::new()
+                .prefix(bad)
+                .tempdir_in(dir.path())
+                .unwrap_err();
+            assert_eq!(err_d.kind(), ErrorKind::InvalidInput);
+
+            let err_sf = Builder::new()
+                .suffix(bad)
+                .tempfile_in(dir.path())
+                .unwrap_err();
+            assert_eq!(err_sf.kind(), ErrorKind::InvalidInput);
+            let err_sd = Builder::new()
+                .suffix(bad)
+                .tempdir_in(dir.path())
+                .unwrap_err();
+            assert_eq!(err_sd.kind(), ErrorKind::InvalidInput);
+        }
+
+        // Empty name and `.` / `..` with zero random bytes are rejected.
+        let empty = Builder::new()
+            .prefix("")
+            .suffix("")
+            .rand_bytes(0)
+            .tempfile_in(dir.path())
+            .unwrap_err();
+        assert_eq!(empty.kind(), ErrorKind::InvalidInput);
+
+        let dot = Builder::new()
+            .prefix(".")
+            .suffix("")
+            .rand_bytes(0)
+            .tempdir_in(dir.path())
+            .unwrap_err();
+        assert_eq!(dot.kind(), ErrorKind::InvalidInput);
+
+        let dotdot = Builder::new()
+            .prefix(".")
+            .suffix(".")
+            .rand_bytes(0)
+            .tempfile_in(dir.path())
+            .unwrap_err();
+        assert_eq!(dotdot.kind(), ErrorKind::InvalidInput);
     }
 
     #[test]

@@ -1,0 +1,49 @@
+use std::{
+    bench::{Bencher, black_box},
+    io::Write,
+};
+
+use tempfile::{Builder, tempdir, tempdir_in, tempfile_in};
+
+#[bench]
+fn bench_tempfile_create_and_drop(b: &mut Bencher) {
+    let dir = tempdir().unwrap();
+    b.iter(|| {
+        let tmp = tempfile_in(dir.path()).unwrap();
+        black_box(tmp.path().as_os_str().len())
+    });
+}
+
+#[bench]
+fn bench_tempdir_create_and_drop(b: &mut Bencher) {
+    let dir = tempdir().unwrap();
+    b.iter(|| {
+        let sub = tempdir_in(dir.path()).unwrap();
+        black_box(sub.path().as_os_str().len())
+    });
+}
+
+#[bench]
+fn bench_builder_tempfile_create_and_drop(b: &mut Bencher) {
+    let dir = tempdir().unwrap();
+    let mut builder = Builder::new();
+    builder.prefix("bench-").suffix(".tmp").rand_bytes(8);
+    b.iter(|| {
+        let tmp = builder.tempfile_in(dir.path()).unwrap();
+        black_box(tmp.path().as_os_str().len())
+    });
+}
+
+#[bench]
+fn bench_tempfile_write_and_persist(b: &mut Bencher) {
+    let dir = tempdir().unwrap();
+    let dest = dir.path().join("persisted.dat");
+    let payload = b"atomic write benchmark payload";
+    b.set_bytes(payload.len() as u64);
+    b.iter(|| {
+        let mut tmp = tempfile_in(dir.path()).unwrap();
+        tmp.write_all(black_box(payload)).unwrap();
+        let file = tmp.persist(&dest).unwrap();
+        black_box(file)
+    });
+}

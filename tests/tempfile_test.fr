@@ -1,0 +1,116 @@
+use std::{
+    fs,
+    io::{self, ErrorKind, Read, Seek, SeekFrom, Write},
+    path::PathBuf,
+};
+
+use tempfile::{Builder, NamedTempFile, PersistError, TempDir, tempdir, tempdir_in, tempfile_in};
+
+#[test]
+fn tempdir_lifecycle_keep_and_close() {
+    let dropped_path: PathBuf;
+    {
+        let dir = tempdir().unwrap();
+        dropped_path = dir.path().to_path_buf();
+        fs::write(dropped_path.join("a.txt"), "alpha").unwrap();
+        assert!(dropped_path.is_dir());
+    }
+    assert!(!dropped_path.exists());
+
+    let parent = TempDir::new().unwrap();
+    let child = tempdir_in(parent.path()).unwrap();
+    let kept = child.keep();
+    assert!(kept.is_dir());
+    assert_eq!(kept.parent(), Some(parent.path()));
+
+    parent.close().unwrap();
+    assert!(!kept.exists());
+}
+
+#[test]
+fn named_tempfile_atomic_persist_and_overwrite() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("config.toml");
+
+    let mut first = Builder::new()
+        .prefix(".config-")
+        .suffix(".tmp")
+        .rand_bytes(8)
+        .tempfile_in(dir.path())
+        .unwrap();
+    first.write_all(b"version = 1\n").unwrap();
+    let _f1 = first.persist(&target).unwrap();
+    assert_eq!(fs::read_to_string(&target).unwrap(), "version = 1\n");
+
+    let mut second = tempfile_in(dir.path()).unwrap();
+    second.write_all(b"version = 2\n").unwrap();
+    let mut f2 = second.persist(&target).unwrap();
+    f2.seek(SeekFrom::Start(0)).unwrap();
+    let mut body = String::new();
+    f2.read_to_string(&mut body).unwrap();
+    assert_eq!(body, "version = 2\n");
+}
+
+#[test]
+fn persist_error_preserves_temp_file_for_recovery() {
+    let dir = tempdir().unwrap();
+    let missing_dest = dir.path().join("no-such-dir").join("out.txt");
+    let fallback_dest = dir.path().join("fallback.txt");
+
+    let mut tmp = NamedTempFile::new_in(dir.path()).unwrap();
+    tmp.write_all(b"important data").unwrap();
+    let tmp_path = tmp.path().to_path_buf();
+
+    let err: PersistError = tmp.persist(&missing_dest).unwrap_err();
+    assert!(tmp_path.is_file());
+    assert_eq!(err.file.path(), tmp_path.as_path());
+
+    // Recover by persisting to a valid destination.
+    let mut persisted = err.file.persist(&fallback_dest).unwrap();
+    assert!(!tmp_path.exists());
+    persisted.seek(SeekFrom::Start(0)).unwrap();
+    let mut read_back = String::new();
+    persisted.read_to_string(&mut read_back).unwrap();
+    assert_eq!(read_back, "important data");
+}
+
+#[test]
+fn persist_error_converts_to_io_error() {
+    fn try_bad_persist() -> io::Result<()> {
+        let dir = tempdir()?;
+        let tmp = tempfile_in(dir.path())?;
+        let bad = dir.path().join("missing").join("file.txt");
+        let _file = tmp.persist(&bad)?;
+        Ok(())
+    }
+
+    let err = try_bad_persist().unwrap_err();
+    assert_eq!(err.kind(), ErrorKind::NotFound);
+}
+
+#[test]
+fn builder_rejects_path_traversal_affixes() {
+    let dir = tempdir().unwrap();
+
+    for bad in ["../out", "nested/file", "nested\\file", ".."].iter() {
+        assert_eq!(
+            Builder::new().prefix(bad).tempfile_in(dir.path()).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            Builder::new().suffix(bad).tempdir_in(dir.path()).unwrap_err().kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+
+    assert_eq!(
+        Builder::new()
+            .prefix("")
+            .suffix("")
+            .rand_bytes(0)
+            .tempfile_in(dir.path())
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+}
